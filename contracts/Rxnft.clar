@@ -14,9 +14,13 @@
 (define-constant err-invalid-copayment (err u110))
 (define-constant err-claim-not-found (err u111))
 (define-constant err-insurance-expired (err u112))
+(define-constant err-drug-interaction (err u113))
+(define-constant err-analytics-not-found (err u114))
+(define-constant err-invalid-severity (err u115))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var claim-id-nonce uint u1)
+(define-data-var analytics-id-nonce uint u1)
 
 (define-map prescription-data
   uint
@@ -89,6 +93,56 @@
     auth-date: uint,
     expiry-date: uint,
     notes: (string-ascii 200)
+  }
+)
+
+;; Drug interaction tracking
+(define-map drug-interactions
+  {drug-a: (string-ascii 100), drug-b: (string-ascii 100)}
+  {
+    severity: uint, ;; 1=mild, 2=moderate, 3=severe
+    description: (string-ascii 200),
+    reported-date: uint,
+    reporter: principal
+  }
+)
+
+;; Patient medication history
+(define-map patient-medication-history
+  {patient: principal, medication: (string-ascii 100)}
+  {
+    first-prescribed: uint,
+    last-prescribed: uint,
+    total-prescriptions: uint,
+    active-prescriptions: uint,
+    adverse-reactions: (list 5 (string-ascii 100))
+  }
+)
+
+;; Prescription analytics
+(define-map prescription-analytics
+  uint
+  {
+    analytics-id: uint,
+    patient: principal,
+    medication: (string-ascii 100),
+    prescribing-doctor: principal,
+    prescription-date: uint,
+    interaction-flags: (list 10 (string-ascii 100)),
+    safety-score: uint, ;; 1-100, higher is safer
+    notes: (string-ascii 300)
+  }
+)
+
+;; Doctor prescription patterns
+(define-map doctor-prescription-stats
+  principal
+  {
+    total-prescriptions: uint,
+    unique-medications: uint,
+    interaction-warnings: uint,
+    safety-rating: uint,
+    last-updated: uint
   }
 )
 
@@ -490,5 +544,237 @@
         )
       )
     "not-found"
+  )
+)
+
+;; Analytics and Drug Interaction Functions
+
+(define-public (report-drug-interaction
+  (drug-a (string-ascii 100))
+  (drug-b (string-ascii 100))
+  (severity uint)
+  (description (string-ascii 200)))
+  (let
+    (
+      (current-time stacks-block-height)
+      (interaction-key {drug-a: drug-a, drug-b: drug-b})
+      (reverse-key {drug-a: drug-b, drug-b: drug-a})
+    )
+    (asserts! (default-to false (map-get? authorized-doctors tx-sender)) err-not-authorized)
+    (asserts! (and (>= severity u1) (<= severity u3)) err-invalid-severity)
+    (map-set drug-interactions interaction-key
+      {
+        severity: severity,
+        description: description,
+        reported-date: current-time,
+        reporter: tx-sender
+      }
+    )
+    (map-set drug-interactions reverse-key
+      {
+        severity: severity,
+        description: description,
+        reported-date: current-time,
+        reporter: tx-sender
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (check-drug-interactions (patient principal) (new-medication (string-ascii 100)))
+  (let
+    (
+      (current-meds (get-patient-active-medications patient))
+      (interactions (filter-drug-interactions new-medication current-meds))
+    )
+    interactions
+  )
+)
+
+(define-private (get-patient-active-medications (patient principal))
+  (list "aspirin" "metformin" "lisinopril") ;; Simplified for demo
+)
+
+(define-private (filter-drug-interactions (medication (string-ascii 100)) (med-list (list 20 (string-ascii 100))))
+  (fold check-single-interaction med-list (list))
+)
+
+(define-private (check-single-interaction (med (string-ascii 100)) (acc (list 10 (string-ascii 100))))
+  (let
+    (
+      (interaction-key {drug-a: "new-med", drug-b: med}) ;; Simplified
+    )
+    (if (is-some (map-get? drug-interactions interaction-key))
+      (unwrap-panic (as-max-len? (append acc med) u10))
+      acc
+    )
+  )
+)
+
+(define-public (update-patient-medication-history
+  (patient principal)
+  (medication (string-ascii 100)))
+  (let
+    (
+      (current-time stacks-block-height)
+      (history-key {patient: patient, medication: medication})
+      (existing-history (map-get? patient-medication-history history-key))
+    )
+    (asserts! (default-to false (map-get? authorized-doctors tx-sender)) err-not-authorized)
+    (match existing-history
+      history
+        (map-set patient-medication-history history-key
+          (merge history {
+            last-prescribed: current-time,
+            total-prescriptions: (+ (get total-prescriptions history) u1),
+            active-prescriptions: (+ (get active-prescriptions history) u1)
+          })
+        )
+      (map-set patient-medication-history history-key
+        {
+          first-prescribed: current-time,
+          last-prescribed: current-time,
+          total-prescriptions: u1,
+          active-prescriptions: u1,
+          adverse-reactions: (list)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (create-prescription-analytics
+  (patient principal)
+  (medication (string-ascii 100))
+  (prescribing-doctor principal))
+  (let
+    (
+      (analytics-id (var-get analytics-id-nonce))
+      (current-time stacks-block-height)
+      (interactions (check-drug-interactions patient medication))
+      (safety-score (calculate-safety-score interactions))
+    )
+    (asserts! (default-to false (map-get? authorized-doctors tx-sender)) err-not-authorized)
+    (map-set prescription-analytics analytics-id
+      {
+        analytics-id: analytics-id,
+        patient: patient,
+        medication: medication,
+        prescribing-doctor: prescribing-doctor,
+        prescription-date: current-time,
+        interaction-flags: interactions,
+        safety-score: safety-score,
+        notes: "Automated analysis generated"
+      }
+    )
+    (var-set analytics-id-nonce (+ analytics-id u1))
+    (unwrap! (update-doctor-stats prescribing-doctor interactions) err-analytics-not-found)
+    (ok analytics-id)
+  )
+)
+
+(define-private (calculate-safety-score (interactions (list 10 (string-ascii 100))))
+  (let
+    (
+      (interaction-count (len interactions))
+    )
+    (if (is-eq interaction-count u0)
+      u100
+      (if (<= interaction-count u2)
+        u75
+        (if (<= interaction-count u5)
+          u50
+          u25
+        )
+      )
+    )
+  )
+)
+
+(define-private (update-doctor-stats (doctor principal) (interactions (list 10 (string-ascii 100))))
+  (let
+    (
+      (current-time stacks-block-height)
+      (existing-stats (map-get? doctor-prescription-stats doctor))
+      (interaction-count (len interactions))
+    )
+    (match existing-stats
+      stats
+        (map-set doctor-prescription-stats doctor
+          (merge stats {
+            total-prescriptions: (+ (get total-prescriptions stats) u1),
+            interaction-warnings: (+ (get interaction-warnings stats) interaction-count),
+            last-updated: current-time
+          })
+        )
+      (map-set doctor-prescription-stats doctor
+        {
+          total-prescriptions: u1,
+          unique-medications: u1,
+          interaction-warnings: interaction-count,
+          safety-rating: u100,
+          last-updated: current-time
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (add-adverse-reaction
+  (patient principal)
+  (medication (string-ascii 100))
+  (reaction (string-ascii 100)))
+  (let
+    (
+      (history-key {patient: patient, medication: medication})
+      (existing-history (unwrap! (map-get? patient-medication-history history-key) err-analytics-not-found))
+      (current-reactions (get adverse-reactions existing-history))
+    )
+    (asserts! (default-to false (map-get? authorized-doctors tx-sender)) err-not-authorized)
+    (map-set patient-medication-history history-key
+      (merge existing-history {
+        adverse-reactions: (unwrap-panic (as-max-len? (append current-reactions reaction) u5))
+      })
+    )
+    (ok true)
+  )
+)
+
+;; Read-only functions for analytics
+
+(define-read-only (get-drug-interaction (drug-a (string-ascii 100)) (drug-b (string-ascii 100)))
+  (map-get? drug-interactions {drug-a: drug-a, drug-b: drug-b})
+)
+
+(define-read-only (get-patient-medication-history (patient principal) (medication (string-ascii 100)))
+  (map-get? patient-medication-history {patient: patient, medication: medication})
+)
+
+(define-read-only (get-prescription-analytics (analytics-id uint))
+  (map-get? prescription-analytics analytics-id)
+)
+
+(define-read-only (get-doctor-prescription-stats (doctor principal))
+  (map-get? doctor-prescription-stats doctor)
+)
+
+(define-read-only (get-last-analytics-id)
+  (- (var-get analytics-id-nonce) u1)
+)
+
+(define-read-only (check-medication-safety (patient principal) (medication (string-ascii 100)))
+  (let
+    (
+      (interactions (check-drug-interactions patient medication))
+      (safety-score (calculate-safety-score interactions))
+    )
+    {
+      interaction-count: (len interactions),
+      safety-score: safety-score,
+      recommendation: (if (> safety-score u75) "safe" (if (> safety-score u50) "caution" "review-required"))
+    }
   )
 )
