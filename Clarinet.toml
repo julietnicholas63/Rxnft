@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Rxnft.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.adherence-tracker]
+path = 'contracts/adherence-tracker.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
